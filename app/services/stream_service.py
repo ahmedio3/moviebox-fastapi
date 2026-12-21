@@ -17,9 +17,18 @@ logger = logging.getLogger(__name__)
 WEB_PLAY_PATH = "/wefeed-h5api-bff/subject/play"
 WEB_API_BASES = (
     "https://h5-api.aoneroom.com",
+    "https://moviebox01.com",
+)
+# MovieBox moved its web player domain from movie-box.co to moviebox01.com
+# (2026-12). Requests carrying the old Referer are rejected with
+# 403 PLAY_V2_REQUIRED, so try the current domains in order and keep the
+# old one last in case it comes back.
+WEB_REFERER_BASES = (
+    "https://moviebox01.com",
+    "https://movieboxhd.net",
     "https://movie-box.co",
 )
-WEB_REFERER_BASE = "https://movie-box.co"
+WEB_REFERER_BASE = WEB_REFERER_BASES[0]
 WEB_USER_AGENT = (
     "Mozilla/5.0 (Linux; Android 15; Pixel 9) "
     "AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -75,32 +84,38 @@ async def _fetch_web_play(
         "supportCodecs[hevc]": 1,
         "supportCodecs[h264]": 1,
     }
-    referer = (
-        f"{WEB_REFERER_BASE}/movies/{detail_path}"
-        f"?id={subject_id}&type=/movie/detail"
-        f"&detailSe={season}&detailEp={episode}&lang=en"
-    )
-    headers = {
-        "User-Agent": WEB_USER_AGENT,
-        "Referer": referer,
-        "Accept": "application/json",
-    }
-
-    for base in WEB_API_BASES:
-        try:
-            response = await client.get_raw(
-                f"{base}{WEB_PLAY_PATH}", params=params, headers=headers
-            )
-            if response.status_code != 200:
-                logger.debug(
-                    f"Web play {base} returned HTTP {response.status_code}"
+    referer = ""
+    for referer_base in WEB_REFERER_BASES:
+        referer = (
+            f"{referer_base}/movies/{detail_path}"
+            f"?id={subject_id}&type=/movie/detail"
+            f"&detailSe={season}&detailEp={episode}&lang=en"
+        )
+        headers = {
+            "User-Agent": WEB_USER_AGENT,
+            "Referer": referer,
+            "Origin": referer_base,
+            "Accept": "application/json",
+        }
+        for base in WEB_API_BASES:
+            try:
+                response = await client.get_raw(
+                    f"{base}{WEB_PLAY_PATH}", params=params, headers=headers
                 )
-                continue
-            data = response.json().get("data") or {}
-            if data.get("streams") or data.get("dash") or data.get("hls"):
-                return data, referer
-        except Exception as e:
-            logger.debug(f"Web play {base} failed: {type(e).__name__}: {e}")
+                if response.status_code != 200:
+                    logger.debug(
+                        f"Web play {base} ref={referer_base} "
+                        f"returned HTTP {response.status_code}"
+                    )
+                    continue
+                data = response.json().get("data") or {}
+                if data.get("streams") or data.get("dash") or data.get("hls"):
+                    return data, referer
+            except Exception as e:
+                logger.debug(
+                    f"Web play {base} ref={referer_base} failed: "
+                    f"{type(e).__name__}: {e}"
+                )
     return None, referer
 
 
