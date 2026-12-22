@@ -1,5 +1,6 @@
 """Discovery endpoints for trending, browsing, and random recommendations."""
 
+import asyncio
 import logging
 import random
 
@@ -118,16 +119,32 @@ async def browse_content(
         else:
             queries = ["2024", "new", "popular", "action", "comedy", "drama", "top"]
 
+        # A bare genre word returns only a handful of catalogue rows, so a
+        # tag page built on it looked nearly empty. Seed the search with a
+        # few phrasings per genre and keep only exact genre matches below;
+        # the seeds widen recall, the filter keeps it honest.
+        if genre:
+            seeds: list[str] = []
+            for g in queries:
+                seeds.extend([g, f"{g} movies", f"{g} series", f"best {g}"])
+            queries = seeds
+
         all_items: list[dict] = []
         async with get_client() as client:
-            for q in queries:
-                searcher = Search(
-                    client_session=client,
-                    query=q,
-                    subject_type=SubjectType.ALL,
-                )
-                data = await searcher.get_content()
-                items = data.get("items", [])
+            async def _seed(q: str) -> list[dict]:
+                try:
+                    searcher = Search(
+                        client_session=client,
+                        query=q,
+                        subject_type=SubjectType.ALL,
+                    )
+                    data = await searcher.get_content()
+                    return data.get("items", []) or []
+                except Exception as ex:
+                    logger.warning(f"Browse seed {q!r} failed: {ex}")
+                    return []
+
+            for items in await asyncio.gather(*[_seed(q) for q in queries]):
                 all_items.extend(items)
 
         if not all_items:
@@ -175,7 +192,12 @@ async def browse_content(
         results = [format_search_item(item) for item in filtered]
 
         if sort == "rating":
-            results.sort(key=lambda x: x.get("rating", 0) or 0, reverse=True)
+            # Playable first, then by rating: a tag page should open on
+            # titles that actually stream.
+            results.sort(
+                key=lambda x: (bool(x.get("has_resource")), x.get("rating", 0) or 0),
+                reverse=True,
+            )
         elif sort == "newest":
             results.sort(key=lambda x: x.get("year", "") or "", reverse=True)
         elif sort == "oldest":

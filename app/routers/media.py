@@ -159,23 +159,41 @@ async def get_download_links(
                         if it_key not in meta_by_ep:
                             meta_by_ep[it_key] = it
 
-            # 4. حل روابط البث المباشر (DASH) بالتوازي لجميع حلقات الشريحة
-            stream_tasks = [
-                resolve_stream_for_episode(
-                    client,
-                    subject_id,
-                    se,
-                    ep,
-                    fetch_mpd=(len(target_episodes) == 1)
-                )
-                for se, ep in target_episodes
-            ]
-            streams_res = await asyncio.gather(*stream_tasks, return_exceptions=True)
+            # 4. حل روابط البث المباشر (DASH) لجميع حلقات الشريحة.
+            # Bounded parallelism plus one retry for the episodes that came
+            # back empty: firing a whole season at the upstream at once used
+            # to drop most episodes (only episode 1 survived), and the app
+            # then showed a one-episode season.
+            resolve_sem = asyncio.Semaphore(4)
+
+            async def _resolve(se: int, ep: int):
+                async with resolve_sem:
+                    return await resolve_stream_for_episode(
+                        client,
+                        subject_id,
+                        se,
+                        ep,
+                        fetch_mpd=(len(target_episodes) == 1),
+                    )
+
+            streams_res = await asyncio.gather(
+                *[_resolve(se, ep) for se, ep in target_episodes],
+                return_exceptions=True,
+            )
             stream_map = {
                 ep_key: res_d
                 for ep_key, res_d in zip(target_episodes, streams_res)
                 if isinstance(res_d, dict) and res_d.get("manifest_url")
             }
+            missing = [key for key in target_episodes if key not in stream_map]
+            if missing and len(target_episodes) > 1:
+                retry_res = await asyncio.gather(
+                    *[_resolve(se, ep) for se, ep in missing],
+                    return_exceptions=True,
+                )
+                for ep_key, res_d in zip(missing, retry_res):
+                    if isinstance(res_d, dict) and res_d.get("manifest_url"):
+                        stream_map[ep_key] = res_d
 
             # 5. تشكيل قائمة روابط التحميل والبث
             for se, ep in target_episodes:
