@@ -514,6 +514,18 @@ async def resolve_stream_for_episode(
         if v2_info and v2_info.get("duration", 0) != 23:
             if ".mpd" in str(v2_info.get("manifest_url") or ""):
                 v2_info["stream_type"] = "dash"
+                sign_cookie = ""
+                for st in v2_data.get("streams") or []:
+                    if st.get("signCookie"):
+                        sign_cookie = str(st["signCookie"]).strip().rstrip(";")
+                        break
+                v2_info["cookie"] = sign_cookie
+                v2_info["headers"] = {
+                    "User-Agent": WEB_USER_AGENT,
+                    "Referer": "https://sportslive.wine",
+                }
+                if sign_cookie:
+                    v2_info["headers"]["Cookie"] = sign_cookie
                 all_res = sorted(
                     {
                         int(r.strip())
