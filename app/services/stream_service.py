@@ -17,13 +17,19 @@ logger = logging.getLogger(__name__)
 WEB_PLAY_PATH = "/wefeed-h5api-bff/subject/play"
 WEB_API_BASES = (
     "https://h5-api.aoneroom.com",
+    "https://movieboxwatch.com",
+    "https://moviebox.ph",
+    "https://movieboxonline.net",
     "https://moviebox01.com",
 )
-# MovieBox moved its web player domain from movie-box.co to moviebox01.com
-# (2026-12). Requests carrying the old Referer are rejected with
-# 403 PLAY_V2_REQUIRED, so try the current domains in order and keep the
-# old one last in case it comes back.
+# MovieBox moved its web player domain again (2026-12): the current detail
+# pages live on movieboxwatch.com, and requests carrying an old Referer get
+# the fake warning clip instead of the real media. Try current domains in
+# order and keep the old ones last in case they come back.
 WEB_REFERER_BASES = (
+    "https://movieboxwatch.com",
+    "https://moviebox.ph",
+    "https://movieboxonline.net",
     "https://moviebox01.com",
     "https://movieboxhd.net",
     "https://movie-box.co",
@@ -96,7 +102,12 @@ async def _fetch_web_play(
             "Referer": referer,
             "Origin": referer_base,
             "Accept": "application/json",
+            "X-Client-Info": '{"timezone":"UTC"}',
+            "X-Request-Lang": "en",
         }
+        visitor_token = getattr(client, "_runtime_token", None)
+        if visitor_token:
+            headers["Authorization"] = f"Bearer {visitor_token}"
         for base in WEB_API_BASES:
             try:
                 response = await client.get_raw(
