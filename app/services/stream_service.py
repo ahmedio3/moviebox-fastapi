@@ -485,6 +485,37 @@ async def resolve_stream_for_episode(
     endpoint is used to recover the real DASH manifest and Edge-Cache-Cookie.
     """
     native_error: Exception | None = None
+    # play-info/v2 is the current native endpoint; it may return direct
+    # signed files even when v1 serves the warning clip.
+    try:
+        v2_params = {"subjectId": subject_id}
+        if season or episode:
+            v2_params.update({"se": season, "ep": episode})
+        v2_data = await client.get_from_api(
+            f"{PLAY_INFO_PATH}/v2",
+            params=v2_params,
+            include_play_mode=True,
+        )
+        v2_items = []
+        for st in v2_data.get("streams") or []:
+            item = dict(st)
+            if not item.get("resourceLink"):
+                item["resourceLink"] = st.get("url")
+            if not item.get("resolution"):
+                res = [
+                    int(r.strip())
+                    for r in str(st.get("resolutions") or "").split(",")
+                    if r.strip().isdigit()
+                ]
+                if res:
+                    item["resolution"] = max(res)
+            v2_items.append(item)
+        v2_info = _mp4_info_from_items(v2_items)
+        if v2_info and v2_info.get("duration", 0) != 23:
+            return v2_info
+    except Exception as e:
+        logger.debug(f"play-info/v2 failed for {subject_id}: {e}")
+
     try:
         data = await client.get_from_api(
             PLAY_INFO_PATH,
