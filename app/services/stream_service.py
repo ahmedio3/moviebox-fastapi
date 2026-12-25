@@ -334,6 +334,142 @@ def estimate_sizes_by_resolution(base_size: int, resolutions: list[int]) -> dict
     return result
 
 
+def _int_or_zero(value) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _mp4_info_from_items(items: list[dict]) -> dict | None:
+    """Builds stream info from direct-file resource/detector items."""
+    variants: dict[int, dict] = {}
+    for item in items:
+        url = str(item.get("resourceLink") or item.get("url") or "")
+        if not url or is_dummy_video(url):
+            continue
+        resolution = _int_or_zero(
+            str(item.get("resolution") or "").rstrip("pP")
+        )
+        if resolution not in variants:
+            variants[resolution] = item
+    if not variants:
+        return None
+    resolutions = sorted((r for r in variants if r > 0), reverse=True)
+    best_resolution = resolutions[0] if resolutions else 0
+    best = variants[best_resolution]
+    best_url = str(best.get("resourceLink") or best.get("url") or "")
+    return {
+        "manifest_url": best_url,
+        "urls_by_resolution": {
+            r: str(it.get("resourceLink") or it.get("url") or "")
+            for r, it in variants.items()
+        },
+        "cookie": "",
+        "headers": {"User-Agent": WEB_USER_AGENT},
+        "resolutions": resolutions,
+        "sizes": {
+            r: _int_or_zero(it.get("size")) for r, it in variants.items()
+        },
+        "codec": best.get("codecName") or best.get("codec"),
+        "duration": _int_or_zero(best.get("duration")),
+        "size": _int_or_zero(best.get("size")),
+        "stream_type": "mp4",
+    }
+
+
+async def _detector_stream_info(
+    client: MovieBoxHttpClient, subject_id: str, season: int, episode: int
+) -> dict | None:
+    """Signed direct files from subject/get resourceDetectors."""
+    try:
+        details = await client.get_from_api(
+            SUBJECT_GET_PATH, params={"subjectId": subject_id}
+        )
+    except Exception as e:
+        logger.debug(f"Detector fetch failed for {subject_id}: {e}")
+        return None
+    items: list[dict] = []
+    for detector in details.get("resourceDetectors") or []:
+        resolution_list = detector.get("resolutionList") or []
+        if resolution_list:
+            items.extend(resolution_list)
+            continue
+        download_url = detector.get("downloadUrl")
+        if download_url:
+            item = dict(detector)
+            item["resourceLink"] = download_url
+            item.setdefault("se", season)
+            item.setdefault("ep", episode)
+            if not item.get("size"):
+                item["size"] = detector.get("firstSize")
+            items.append(item)
+    matching = [
+        it
+        for it in items
+        if _int_or_zero(it.get("se")) == season
+        and _int_or_zero(it.get("ep")) == episode
+    ]
+    return _mp4_info_from_items(matching or items)
+
+
+async def _resource_stream_info(
+    client: MovieBoxHttpClient, subject_id: str, season: int, episode: int
+) -> dict | None:
+    """Direct files from resource/v2, recovering dummy links via
+    resource-position/v2 (the documented recovery when play-info and
+    resource links are replaced by the warning clip)."""
+    try:
+        data = await client.get_from_api(
+            "/wefeed-mobile-bff/subject-api/resource/v2",
+            params={
+                "subjectId": subject_id,
+                "page": 1,
+                "perPage": 20,
+                "all": 0,
+                "startPosition": 1,
+                "endPosition": 1,
+                "pagerMode": 2,
+                "resolution": 0,
+                "se": season,
+                "epFrom": episode,
+                "epTo": episode,
+                "isVip": "true",
+            },
+        )
+    except Exception as e:
+        logger.debug(f"resource/v2 failed for {subject_id}: {e}")
+        return None
+    items = data.get("list") or []
+    info = _mp4_info_from_items(items)
+    if info:
+        return info
+    for item in items:
+        origin = str(item.get("resourceLink") or item.get("url") or "")
+        resource_id = item.get("resourceId") or item.get("id")
+        if not origin or not is_dummy_video(origin) or not resource_id:
+            continue
+        try:
+            recovered = await client.get_from_api(
+                "/wefeed-mobile-bff/subject-api/resource-position/v2",
+                params={
+                    "subjectId": subject_id,
+                    "resourceId": str(resource_id),
+                    "failUrl": origin,
+                    "failCode": "404",
+                    "resourceNum": "0",
+                    "isVip": "true",
+                },
+            )
+        except Exception as e:
+            logger.debug(f"resource-position failed for {subject_id}: {e}")
+            continue
+        info = _mp4_info_from_items(recovered.get("list") or [])
+        if info:
+            return info
+    return None
+
+
 async def resolve_stream_for_episode(
     client: MovieBoxHttpClient,
     subject_id: str,
@@ -438,6 +574,18 @@ async def resolve_stream_for_episode(
                     f"🌐 Resolved {subject_id} S{season}E{episode} via web play fallback"
                 )
                 return info
+
+    # Documented recoveries when every play endpoint serves the warning
+    # clip: signed detector files, then resource/v2 direct files with
+    # resource-position recovery.
+    for fallback in (_detector_stream_info, _resource_stream_info):
+        info = await fallback(client, subject_id, season, episode)
+        if info:
+            logger.info(
+                f"🌐 Resolved {subject_id} S{season}E{episode} via "
+                f"{fallback.__name__}"
+            )
+            return info
 
     if native_error:
         logger.warning(
