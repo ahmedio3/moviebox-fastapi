@@ -512,6 +512,26 @@ async def resolve_stream_for_episode(
             v2_items.append(item)
         v2_info = _mp4_info_from_items(v2_items)
         if v2_info and v2_info.get("duration", 0) != 23:
+            if ".mpd" in str(v2_info.get("manifest_url") or ""):
+                v2_info["stream_type"] = "dash"
+                all_res = sorted(
+                    {
+                        int(r.strip())
+                        for st in v2_data.get("streams") or []
+                        for r in str(st.get("resolutions") or "").split(",")
+                        if r.strip().isdigit()
+                    },
+                    reverse=True,
+                )
+                if all_res:
+                    v2_info["resolutions"] = all_res
+                    v2_info["urls_by_resolution"] = {
+                        r: v2_info["manifest_url"] for r in all_res
+                    }
+                    if v2_info.get("size"):
+                        v2_info["sizes"] = estimate_sizes_by_resolution(
+                            v2_info["size"], all_res
+                        )
             return v2_info
     except Exception as e:
         logger.debug(f"play-info/v2 failed for {subject_id}: {e}")
